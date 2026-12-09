@@ -493,7 +493,8 @@ class TabularDatasource(Datasource):
             table_name: table as written in SQL, with an optional schema and catalog such as
                 analytics.daily_sales. Parts in double quotes or backticks may contain dots and
                 keep their case.
-            data: rows to write. The index of a pandas DataFrame is not written.
+            data: rows to write. Named index levels of a pandas DataFrame, such as groupby
+                keys, are written as columns. An unnamed index is not written.
             if_table_exists: what to do when the table exists. fail raises, append adds the
                 rows, replace recreates the table from data, and truncate deletes its rows and
                 keeps its definition. A missing table is created in every mode.
@@ -508,6 +509,9 @@ class TabularDatasource(Datasource):
         """
         if isinstance(data, pandas.DataFrame):
             try:
+                named_levels = [name for name in data.index.names if name is not None]
+                if named_levels:
+                    data = data.reset_index(level=named_levels)
                 data = pyarrow.Table.from_pandas(data, preserve_index=False)
             except (ValueError, TypeError, OverflowError, ArrowException) as exc:
                 raise DominoError(f"The DataFrame cannot be converted to Arrow: {exc}") from None

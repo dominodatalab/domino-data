@@ -559,6 +559,31 @@ def test_write_dataframe_sends_the_datasource_overrides(
     assert json.loads(options["domino.credentialOverwrites"]) == {"token": "token, jeton, gettone"}
 
 
+def test_write_dataframe_writes_named_index_levels(flight_server):
+    """Groupby keys in the index are written as columns, and an unnamed index is not."""
+    puts = record_puts(flight_server)
+    sales = pandas.DataFrame(
+        {"region": ["EU", "EU", "US"], "day": [1, 1, 2], "amount": [1.0, 2.0, 3.0]}
+    )
+    datasource = ds.TabularDatasource(
+        auth_type="Basic",
+        client=ds.DataSourceClient(),
+        config={},
+        datasource_type="PostgreSQLConfig",
+        identifier="ds1",
+        name="warehouse",
+        owner="owner",
+    )
+
+    datasource.write_dataframe("daily", sales.groupby(["region", "day"]).sum())
+
+    assert puts[0].table.to_pydict() == {
+        "region": ["EU", "US"],
+        "day": [1, 2],
+        "amount": [3.0, 3.0],
+    }
+
+
 @pytest.mark.parametrize(
     "data,message",
     [
