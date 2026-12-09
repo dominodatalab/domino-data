@@ -1,6 +1,6 @@
 """Datasource module."""
 
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Union, cast
 
 import configparser
 import contextlib
@@ -474,6 +474,52 @@ class TabularDatasource(Datasource):
         return self.client.execute(
             self.identifier,
             query,
+            config=self._config_override.config(),
+            credential=self._get_credential_override(),
+        )
+
+    def write_dataframe(
+        self,
+        table_name: str,
+        data: Union[pandas.DataFrame, pyarrow.Table],
+        *,
+        if_table_exists: WriteMode = "fail",
+    ) -> int:
+        """Write a data frame to a table of the datasource, all rows or none.
+
+        If the write fails for any reason, the table is left exactly as it was.
+
+        Args:
+            table_name: table as written in SQL, with an optional schema and catalog such as
+                analytics.daily_sales. Parts in double quotes or backticks may contain dots and
+                keep their case.
+            data: rows to write. The index of a pandas DataFrame is not written.
+            if_table_exists: what to do when the table exists. fail raises, append adds the
+                rows, replace recreates the table from data, and truncate deletes its rows and
+                keeps its definition. A missing table is created in every mode.
+
+        Returns:
+            Number of rows written
+
+        Raises:
+            DominoError: if data is neither a pandas DataFrame nor a pyarrow Table or cannot be
+                converted to Arrow, an argument is invalid, a column type cannot be written, a
+                row is too large, or the proxy fails the write
+        """
+        if isinstance(data, pandas.DataFrame):
+            try:
+                data = pyarrow.Table.from_pandas(data, preserve_index=False)
+            except (ValueError, TypeError, OverflowError, ArrowException) as exc:
+                raise DominoError(f"The DataFrame cannot be converted to Arrow: {exc}") from None
+        elif not isinstance(data, pyarrow.Table):
+            raise DominoError(
+                f"data must be a pandas DataFrame or a pyarrow Table, not {type(data).__name__}"
+            )
+        return self.client.write_table(
+            self.identifier,
+            table_name,
+            data,
+            if_table_exists=if_table_exists,
             config=self._config_override.config(),
             credential=self._get_credential_override(),
         )

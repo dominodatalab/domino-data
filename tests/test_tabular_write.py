@@ -4,9 +4,12 @@ from typing import Dict, Iterator, List, NamedTuple, Tuple
 
 import datetime
 import decimal
+import json
 import os
 import signal
 
+import httpx
+import numpy
 import pandas
 import pyarrow
 import pytest
@@ -524,3 +527,73 @@ def test_write_table_explains_an_older_proxy(flight_server):
 
     with pytest.raises(ds.DominoError, match="Writing tables is not supported"):
         ds.DataSourceClient().write_table("ds1", "t", pyarrow.table({"id": [1]}))
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pandas.DataFrame({"id": [1, 2], "name": ["a", "b"]}, index=[10, 11]),
+        pyarrow.table({"id": [1, 2], "name": ["a", "b"]}),
+    ],
+)
+def test_write_dataframe_sends_the_datasource_overrides(
+    datafx, flight_server, monkeypatch, respx_mock, data
+):
+    """write_dataframe sends the rows without the index, and the overrides query() sends."""
+    monkeypatch.delenv("DOMINO_API_PROXY")
+    monkeypatch.setenv("DOMINO_TOKEN_FILE", "tests/data/domino_jwt")
+    respx_mock.get("http://domino/v4/datasource/name/snowflake").mock(
+        return_value=httpx.Response(200, json=datafx("snowflake_oauth")),
+    )
+    puts = record_puts(flight_server)
+    snowflake = ds.cast(ds.TabularDatasource, ds.DataSourceClient().get_datasource("snowflake"))
+    snowflake.update(ds.SnowflakeConfig(warehouse="xxl", role="loader"))
+
+    rows = snowflake.write_dataframe("analytics.daily_sales", data, if_table_exists="append")
+
+    options = decode_command(puts[0].command)["options"]
+    assert rows == 2
+    assert puts[0].table.to_pydict() == {"id": [1, 2], "name": ["a", "b"]}
+    assert options["domino.datasourceId"] == "61687566a71c0c05f92e9168"
+    assert json.loads(options["domino.configOverwrites"]) == {"warehouse": "xxl", "role": "loader"}
+    assert json.loads(options["domino.credentialOverwrites"]) == {"token": "token, jeton, gettone"}
+
+
+@pytest.mark.parametrize(
+    "data,message",
+    [
+        ([{"id": 1}], "data must be a pandas DataFrame or a pyarrow Table, not list"),
+        ({"id": [1]}, "data must be a pandas DataFrame or a pyarrow Table, not dict"),
+        (
+            pyarrow.RecordBatchReader.from_batches(
+                pyarrow.schema([("id", pyarrow.int64())]), iter([])
+            ),
+            "data must be a pandas DataFrame or a pyarrow Table, not RecordBatchReader",
+        ),
+        (pandas.DataFrame({"z": numpy.array([1j, 2j])}), "The DataFrame cannot be converted"),
+        (pandas.DataFrame({"n": [2**70, 1]}), "The DataFrame cannot be converted"),
+        (
+            pandas.DataFrame({"s": pandas.arrays.SparseArray([0, 0, 1])}),
+            "The DataFrame cannot be converted",
+        ),
+    ],
+    ids=["list", "dict", "RecordBatchReader", "complex", "int over int64", "sparse"],
+)
+def test_write_dataframe_refuses_data_it_cannot_send(flight_server, data, message):
+    """Data that is not a DataFrame or Table, or does not convert to Arrow, fails before sending."""
+    puts = record_puts(flight_server)
+    datasource = ds.TabularDatasource(
+        auth_type="Basic",
+        client=ds.DataSourceClient(),
+        config={},
+        datasource_type="PostgreSQLConfig",
+        identifier="ds1",
+        name="warehouse",
+        owner="owner",
+    )
+
+    with pytest.raises(ds.DominoError) as info:
+        datasource.write_dataframe("t", data)
+
+    assert str(info.value).startswith(message)
+    assert puts == []
