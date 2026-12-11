@@ -1,8 +1,9 @@
 """Datasource module."""
 
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Optional, Union, cast
 
 import configparser
+import contextlib
 import json
 import os
 from os.path import exists
@@ -11,6 +12,7 @@ import attr
 import backoff
 import httpx
 import pandas
+import pyarrow
 import urllib3
 from httpx._config import DEFAULT_TIMEOUT_CONFIG
 from pyarrow import ArrowException, flight, parquet
@@ -31,6 +33,16 @@ from datasource_api_client.models import (
     ProxyErrorResponse,
 )
 
+from ._tabular_write import (
+    WriteMode,
+    check_column_types,
+    decode_dictionaries,
+    ingest_command,
+    ingest_options,
+    parse_table_name,
+    record_batches,
+    record_count,
+)
 from .auth import AuthenticatedClient, AuthMiddlewareFactory, ProxyClient, get_jwt_token
 from .configuration_gen import Config, CredElem, DatasourceConfig, find_datasource_klass
 from .logging import logger
@@ -466,6 +478,56 @@ class TabularDatasource(Datasource):
             credential=self._get_credential_override(),
         )
 
+    def write_dataframe(
+        self,
+        table_name: str,
+        data: Union[pandas.DataFrame, pyarrow.Table],
+        *,
+        if_table_exists: WriteMode = "fail",
+    ) -> int:
+        """Write a data frame to a table of the datasource, all rows or none.
+
+        If the write fails for any reason, the table is left exactly as it was.
+
+        Args:
+            table_name: table as written in SQL, with an optional schema and catalog such as
+                analytics.daily_sales. Parts in double quotes or backticks may contain dots and
+                keep their case.
+            data: rows to write. Named index levels of a pandas DataFrame, such as groupby
+                keys, are written as columns. An unnamed index is not written.
+            if_table_exists: what to do when the table exists. fail raises, append adds the
+                rows, replace recreates the table from data, and truncate deletes its rows and
+                keeps its definition. A missing table is created in every mode.
+
+        Returns:
+            Number of rows written
+
+        Raises:
+            DominoError: if data is neither a pandas DataFrame nor a pyarrow Table or cannot be
+                converted to Arrow, an argument is invalid, a column type cannot be written, a
+                row is too large, or the proxy fails the write
+        """
+        if isinstance(data, pandas.DataFrame):
+            try:
+                named_levels = [name for name in data.index.names if name is not None]
+                if named_levels:
+                    data = data.reset_index(level=named_levels)
+                data = pyarrow.Table.from_pandas(data, preserve_index=False)
+            except (ValueError, TypeError, OverflowError, ArrowException) as exc:
+                raise DominoError(f"The DataFrame cannot be converted to Arrow: {exc}") from None
+        elif not isinstance(data, pyarrow.Table):
+            raise DominoError(
+                f"data must be a pandas DataFrame or a pyarrow Table, not {type(data).__name__}"
+            )
+        return self.client.write_table(
+            self.identifier,
+            table_name,
+            data,
+            if_table_exists=if_table_exists,
+            config=self._config_override.config(),
+            credential=self._get_credential_override(),
+        )
+
 
 @attr.s
 class ObjectStoreDatasource(Datasource):
@@ -896,3 +958,93 @@ class DataSourceClient:
     @backoff.on_exception(backoff.expo, flight.FlightUnauthenticatedError, max_time=60)
     def _do_get(self, ticket: str) -> flight.FlightStreamReader:
         return self.proxy.do_get(flight.Ticket(ticket))
+
+    def write_table(  # pylint: disable=too-many-arguments
+        self,
+        datasource_id: str,
+        table_name: str,
+        table: pyarrow.Table,
+        if_table_exists: WriteMode = "fail",
+        config: Optional[Dict[str, str]] = None,
+        credential: Optional[Dict[str, str]] = None,
+    ) -> int:
+        """Write an Arrow table to a table of a datasource, all rows or none.
+
+        Args:
+            datasource_id: unique identifier of a datasource
+            table_name: table as written in SQL, with an optional schema and catalog
+            table: rows to write
+            if_table_exists: one of fail, append, replace or truncate
+            config: overwrite configuration dictionary
+            credential: overwrite credential dictionary
+
+        Returns:
+            Number of rows the proxy wrote
+
+        Raises:
+            DominoError: if an argument is invalid, a column type cannot be written, a row is too
+                large, the proxy does not support writes, the proxy fails the write, or the proxy
+                reports a row count other than the table's
+        """
+        logger.info(
+            "write_table",
+            datasource_id=datasource_id,
+            table_name=table_name,
+            if_table_exists=if_table_exists,
+        )
+        if not isinstance(table, pyarrow.Table):
+            raise DominoError(f"table must be a pyarrow Table, not {type(table).__name__}")
+
+        try:
+            options = ingest_options(datasource_id, table.num_rows, config, credential)
+            command = ingest_command(parse_table_name(table_name), if_table_exists, options)
+            table = decode_dictionaries(table)
+            check_column_types(table)
+            batches = record_batches(table)
+        except ValueError as exc:
+            raise DominoError(str(exc)) from None
+
+        try:
+            self._set_proxy()
+            metadata = self._do_put(command, table.schema, batches)
+        except pyarrow.ArrowNotImplementedError as exc:
+            logger.exception(exc)
+            raise DominoError(
+                "Writing tables is not supported by this Domino version or data source type: "
+                f"{_unpack_flight_error(str(exc))}"
+            ) from None
+        except (flight.FlightError, ArrowException) as exc:
+            logger.exception(exc)
+            raise DominoError(_unpack_flight_error(str(exc))) from None
+        try:
+            written = record_count(metadata)
+        except ValueError as exc:
+            raise DominoError(str(exc)) from None
+        if written != table.num_rows:
+            raise DominoError(
+                f"The write ended without an error, but the proxy's row count is {written}, "
+                f"not the {table.num_rows} rows sent. Check the table before writing again"
+            )
+        return written
+
+    @backoff.on_exception(backoff.expo, flight.FlightUnauthenticatedError, max_time=60)
+    def _do_put(
+        self, command: bytes, schema: pyarrow.Schema, batches: List[pyarrow.RecordBatch]
+    ) -> Optional[pyarrow.Buffer]:
+        writer, reader = self.proxy.do_put(flight.FlightDescriptor.for_command(command), schema)
+        try:
+            for batch in batches:
+                writer.write_batch(batch)
+            writer.done_writing()
+            metadata = reader.read()
+        except (flight.FlightError, ArrowException):
+            writer.close()
+            raise
+        except BaseException:
+            # pyarrow cannot cancel a DoPut, so close() half-closes and the proxy refuses an
+            # upload short of domino.rowCount.
+            with contextlib.suppress(flight.FlightError, ArrowException):
+                writer.close()
+            raise
+        writer.close()
+        return metadata
