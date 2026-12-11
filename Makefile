@@ -79,8 +79,9 @@ mypy:
 check-safety:
 	poetry check
 	# TODO remove pip ignore flag when fixed
-	# TODO remove the filelock ignores (SFTY-202610*) once safety allows filelock>=4.3; safety 3.8.1 pins filelock<4.0. Dev-only transitive dependency.
-	poetry run safety check --full-report -i 62044 -i 70612 -i 73884 -i 76170 -i 75976 -i 77744 -i 77745 -i 83159 -i 82754 -i SFTY-20261017-72390 -i SFTY-20261017-54654 -i SFTY-20261017-57659 -i SFTY-20261020-11422 -i SFTY-20261020-13394 -i SFTY-20261020-18367 -i SFTY-20261020-25530 -i SFTY-20261020-34461 -i SFTY-20261020-81101 -i SFTY-20261020-91319 -i SFTY-20261023-10299 -i SFTY-20261023-16869 -i SFTY-20261023-24590
+	# TODO remove the filelock ignores (SFTY-20261017/20/23-*) once safety allows filelock>=4.3; safety 3.8.1 pins filelock<4.0. Dev-only transitive dependency.
+	# TODO remove the platformdirs ignores (SFTY-20261028-*) when Python 3.10 is dropped; the fix (4.14.0) requires Python>=3.11. Dev-only transitive dependency.
+	poetry run safety check --full-report -i 62044 -i 70612 -i 73884 -i 76170 -i 75976 -i 77744 -i 77745 -i 83159 -i 82754 -i SFTY-20261017-72390 -i SFTY-20261017-54654 -i SFTY-20261017-57659 -i SFTY-20261020-11422 -i SFTY-20261020-13394 -i SFTY-20261020-18367 -i SFTY-20261020-25530 -i SFTY-20261020-34461 -i SFTY-20261020-81101 -i SFTY-20261020-91319 -i SFTY-20261023-10299 -i SFTY-20261023-16869 -i SFTY-20261023-24590 -i SFTY-20261028-07716 -i SFTY-20261028-25397 -i SFTY-20261028-45236 -i SFTY-20261028-86346 -i SFTY-20261028-93629 -i SFTY-20261028-99715
 	poetry run bandit -ll --recursive domino_data tests
 
 .PHONY: lint
